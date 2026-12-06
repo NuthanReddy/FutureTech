@@ -13,8 +13,14 @@ Key concepts:
 
 Time Complexity:
     - Lookup:       O(log n) where n = total virtual nodes (binary search)
-    - Add node:     O(v log n) where v = virtual nodes per physical node
-    - Remove node:  O(v log n)
+    - Add node:     O(v * n) — v virtual-node inserts, each an O(n) bisect.insort.
+                    The binary search is O(log n) but the underlying list shift
+                    to keep _sorted_keys ordered dominates at O(n).
+    - Remove node:  O(v * n) — same O(n) list-shift cost per virtual node.
+
+Thread-safety:
+    All public operations are guarded by an RLock so the ring can be shared
+    across worker threads (add/remove/lookup are internally consistent).
 
 Space Complexity:
     - O(n * v) for the ring positions
@@ -24,6 +30,7 @@ from __future__ import annotations
 
 import bisect
 import hashlib
+import threading
 from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Optional
@@ -83,11 +90,14 @@ class ConsistentHashRing:
         self._ring: dict[int, Node] = {}
         self._sorted_keys: list[int] = []
         self._nodes: set[Node] = set()
+        # Reentrant so read methods can be called while holding the lock.
+        self._lock = threading.RLock()
 
     @property
     def nodes(self) -> set[Node]:
         """Return the set of physical nodes in the ring."""
-        return self._nodes.copy()
+        with self._lock:
+            return self._nodes.copy()
 
     def add_node(self, node: Node) -> None:
         """
@@ -96,14 +106,15 @@ class ConsistentHashRing:
         Args:
             node: The node to add
         """
-        if node in self._nodes:
-            return
-        self._nodes.add(node)
-        for i in range(self.num_replicas):
-            virtual_key = f"{node.name}:vnode{i}"
-            hash_val = _hash(virtual_key)
-            self._ring[hash_val] = node
-            bisect.insort(self._sorted_keys, hash_val)
+        with self._lock:
+            if node in self._nodes:
+                return
+            self._nodes.add(node)
+            for i in range(self.num_replicas):
+                virtual_key = f"{node.name}:vnode{i}"
+                hash_val = _hash(virtual_key)
+                self._ring[hash_val] = node
+                bisect.insort(self._sorted_keys, hash_val)
 
     def remove_node(self, node: Node) -> None:
         """
@@ -112,17 +123,18 @@ class ConsistentHashRing:
         Args:
             node: The node to remove
         """
-        if node not in self._nodes:
-            return
-        self._nodes.discard(node)
-        for i in range(self.num_replicas):
-            virtual_key = f"{node.name}:vnode{i}"
-            hash_val = _hash(virtual_key)
-            if hash_val in self._ring:
-                del self._ring[hash_val]
-                idx = bisect.bisect_left(self._sorted_keys, hash_val)
-                if idx < len(self._sorted_keys) and self._sorted_keys[idx] == hash_val:
-                    self._sorted_keys.pop(idx)
+        with self._lock:
+            if node not in self._nodes:
+                return
+            self._nodes.discard(node)
+            for i in range(self.num_replicas):
+                virtual_key = f"{node.name}:vnode{i}"
+                hash_val = _hash(virtual_key)
+                if hash_val in self._ring:
+                    del self._ring[hash_val]
+                    idx = bisect.bisect_left(self._sorted_keys, hash_val)
+                    if idx < len(self._sorted_keys) and self._sorted_keys[idx] == hash_val:
+                        self._sorted_keys.pop(idx)
 
     def get_node(self, key: str) -> Optional[Node]:
         """
@@ -136,15 +148,16 @@ class ConsistentHashRing:
         Returns:
             The responsible Node, or None if the ring is empty
         """
-        if not self._ring:
-            return None
+        with self._lock:
+            if not self._ring:
+                return None
 
-        hash_val = _hash(key)
-        idx = bisect.bisect_right(self._sorted_keys, hash_val)
-        # Wrap around if past the last position
-        if idx == len(self._sorted_keys):
-            idx = 0
-        return self._ring[self._sorted_keys[idx]]
+            hash_val = _hash(key)
+            idx = bisect.bisect_right(self._sorted_keys, hash_val)
+            # Wrap around if past the last position
+            if idx == len(self._sorted_keys):
+                idx = 0
+            return self._ring[self._sorted_keys[idx]]
 
     def get_nodes(self, key: str, count: int = 1) -> list[Node]:
         """
@@ -160,28 +173,29 @@ class ConsistentHashRing:
         Returns:
             List of up to `count` distinct Nodes
         """
-        if not self._ring:
-            return []
+        with self._lock:
+            if not self._ring:
+                return []
 
-        count = min(count, len(self._nodes))
-        result: list[Node] = []
-        seen: set[str] = set()
+            count = min(count, len(self._nodes))
+            result: list[Node] = []
+            seen: set[str] = set()
 
-        hash_val = _hash(key)
-        idx = bisect.bisect_right(self._sorted_keys, hash_val)
+            hash_val = _hash(key)
+            idx = bisect.bisect_right(self._sorted_keys, hash_val)
 
-        checked = 0
-        total_positions = len(self._sorted_keys)
-        while len(result) < count and checked < total_positions:
-            pos = idx % total_positions
-            node = self._ring[self._sorted_keys[pos]]
-            if node.name not in seen:
-                seen.add(node.name)
-                result.append(node)
-            idx += 1
-            checked += 1
+            checked = 0
+            total_positions = len(self._sorted_keys)
+            while len(result) < count and checked < total_positions:
+                pos = idx % total_positions
+                node = self._ring[self._sorted_keys[pos]]
+                if node.name not in seen:
+                    seen.add(node.name)
+                    result.append(node)
+                idx += 1
+                checked += 1
 
-        return result
+            return result
 
     def get_distribution(self, keys: list[str]) -> dict[str, int]:
         """

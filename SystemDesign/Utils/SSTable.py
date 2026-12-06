@@ -3,9 +3,11 @@ SSTable (Sorted String Table) + LSM Tree Implementation
 
 An LSM (Log-Structured Merge) tree storage engine that provides:
 - Fast writes via an in-memory sorted buffer (MemTable)
+- Durability via a write-ahead log (WAL) replayed on restart (crash recovery)
 - Persistent storage via immutable SSTable files on disk
-- Efficient reads using sparse indexes and bloom filters
+- Efficient reads using sparse indexes and right-sized bloom filters
 - Background compaction to merge and clean up SSTables
+- Thread-safe public API (put/get/delete/compact) via a reentrant lock
 
 Architecture:
     Write Path: Client → MemTable (sorted, in-memory) → flush to SSTable on disk
@@ -26,7 +28,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -67,6 +71,25 @@ class BloomFilter:
         self.size = size
         self.num_hashes = num_hashes
         self.bit_array = [False] * size
+
+    @classmethod
+    def optimal(cls, expected_items: int, false_positive_rate: float = 0.01) -> "BloomFilter":
+        """Build a bloom filter sized for ``expected_items`` at a target FP rate.
+
+        Uses the standard formulas:
+            m = ceil(-(n * ln p) / (ln 2)^2)   # number of bits
+            k = round((m / n) * ln 2)          # number of hash functions
+
+        A fixed 1024-bit filter saturates once n approaches ~1000 keys (its
+        false-positive rate climbs toward 100%, defeating the point of the
+        filter). Sizing ``m`` from ``n`` keeps the FP rate at ``p`` regardless of
+        how many keys the SSTable holds.
+        """
+        n = max(1, expected_items)
+        p = min(max(false_positive_rate, 1e-6), 0.5)
+        m = max(8, math.ceil(-(n * math.log(p)) / (math.log(2) ** 2)))
+        k = max(1, round((m / n) * math.log(2)))
+        return cls(size=m, num_hashes=k)
 
     def _hashes(self, key: str) -> list[int]:
         """Generate multiple hash positions for a key."""
@@ -194,7 +217,7 @@ class SSTable:
         Returns:
             SSTable instance ready for reads
         """
-        bloom = BloomFilter()
+        bloom = BloomFilter.optimal(len(entries) or 1)
         sparse_index = SparseIndex(interval=index_interval)
 
         sorted_keys = sorted(entries.keys())
@@ -260,6 +283,10 @@ class MemTable:
     def put(self, key: str, value: str) -> None:
         self.entries[key] = SSTableEntry(key=key, value=value)
 
+    def put_entry(self, entry: SSTableEntry) -> None:
+        """Insert a pre-built entry (used for WAL replay and timestamp fidelity)."""
+        self.entries[entry.key] = entry
+
     def delete(self, key: str) -> None:
         """Mark a key as deleted with a tombstone."""
         self.entries[key] = SSTableEntry(key=key, value=TOMBSTONE)
@@ -304,9 +331,18 @@ class LSMTree:
         self.memtable = MemTable(max_size=memtable_size)
         self.sstables: list[SSTable] = []  # newest first
         self._sstable_counter = 0
+        # Reentrant: put()/delete() may call _flush() while holding the lock.
+        self._lock = threading.RLock()
+        self.wal_path = os.path.join(data_dir, "wal.log")
+        self._wal_file = None
 
         os.makedirs(data_dir, exist_ok=True)
         self._load_existing_sstables()
+        # Replay any writes that were in the MemTable but not yet flushed when
+        # the process last stopped (crash recovery), then open the WAL for
+        # appending new writes.
+        self._recover_from_wal()
+        self._wal_file = open(self.wal_path, "a", encoding="utf-8")
 
     def _load_existing_sstables(self) -> None:
         """Load any existing SSTable files from the data directory."""
@@ -328,13 +364,19 @@ class LSMTree:
         """
         Write a key-value pair. Flushes MemTable to disk if full.
 
+        The write is appended to the write-ahead log (and fsync'd) before being
+        applied to the MemTable, so it survives a crash before the next flush.
+
         Args:
             key: The key to store
             value: The value to associate with the key
         """
-        self.memtable.put(key, value)
-        if self.memtable.is_full():
-            self._flush()
+        with self._lock:
+            entry = SSTableEntry(key=key, value=value)
+            self._append_wal(entry)
+            self.memtable.put_entry(entry)
+            if self.memtable.is_full():
+                self._flush()
 
     def delete(self, key: str) -> None:
         """
@@ -342,9 +384,12 @@ class LSMTree:
 
         The actual removal happens during compaction.
         """
-        self.memtable.delete(key)
-        if self.memtable.is_full():
-            self._flush()
+        with self._lock:
+            entry = SSTableEntry(key=key, value=TOMBSTONE)
+            self._append_wal(entry)
+            self.memtable.put_entry(entry)
+            if self.memtable.is_full():
+                self._flush()
 
     def get(self, key: str) -> Optional[str]:
         """
@@ -353,18 +398,19 @@ class LSMTree:
         Search order: MemTable → SSTables (newest to oldest).
         Returns None if the key doesn't exist or has been deleted.
         """
-        # Check memtable first
-        entry = self.memtable.get(key)
-        if entry is not None:
-            return None if entry.is_deleted() else entry.value
-
-        # Check SSTables from newest to oldest
-        for sstable in self.sstables:
-            entry = sstable.get(key)
+        with self._lock:
+            # Check memtable first
+            entry = self.memtable.get(key)
             if entry is not None:
                 return None if entry.is_deleted() else entry.value
 
-        return None
+            # Check SSTables from newest to oldest
+            for sstable in self.sstables:
+                entry = sstable.get(key)
+                if entry is not None:
+                    return None if entry.is_deleted() else entry.value
+
+            return None
 
     def _flush(self) -> None:
         """Flush the current MemTable to a new SSTable on disk."""
@@ -377,6 +423,46 @@ class LSMTree:
         sstable = SSTable.flush_to_disk(self.memtable.entries, filepath)
         self.sstables.insert(0, sstable)  # newest first
         self.memtable.clear()
+        # The flushed writes are now durable in the SSTable, so the WAL that was
+        # protecting them can be truncated.
+        self._truncate_wal()
+
+    # -- write-ahead log ----------------------------------------------------
+
+    def _append_wal(self, entry: SSTableEntry) -> None:
+        """Append an entry to the WAL and fsync so it survives a crash."""
+        if self._wal_file is None:
+            return
+        self._wal_file.write(json.dumps(entry.to_dict()) + "\n")
+        self._wal_file.flush()
+        os.fsync(self._wal_file.fileno())
+
+    def _truncate_wal(self) -> None:
+        """Reset the WAL after a successful flush (its entries are now on disk)."""
+        if self._wal_file is not None:
+            self._wal_file.close()
+        # Truncate to empty, then reopen for appending.
+        open(self.wal_path, "w", encoding="utf-8").close()
+        self._wal_file = open(self.wal_path, "a", encoding="utf-8")
+
+    def _recover_from_wal(self) -> None:
+        """Replay un-flushed WAL entries back into the MemTable on startup."""
+        if not os.path.exists(self.wal_path):
+            return
+        recovered = 0
+        with open(self.wal_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = SSTableEntry.from_dict(json.loads(line))
+                except (json.JSONDecodeError, KeyError):
+                    continue  # skip a torn final record from a mid-write crash
+                self.memtable.put_entry(entry)
+                recovered += 1
+        if recovered:
+            print(f"[WAL] recovered {recovered} un-flushed entr(y|ies) from {self.wal_path}")
 
     def compact(self) -> None:
         """
@@ -386,38 +472,43 @@ class LSMTree:
         - Removes tombstoned entries
         - Replaces all existing SSTables with one merged file
         """
-        if len(self.sstables) < 2:
-            return
+        with self._lock:
+            if len(self.sstables) < 2:
+                return
 
-        # Collect all entries from all SSTables
-        merged: dict[str, SSTableEntry] = {}
-        # Process oldest first so newer entries overwrite older ones
-        for sstable in reversed(self.sstables):
-            for entry in sstable.all_entries():
-                if entry.key not in merged or entry.timestamp >= merged[entry.key].timestamp:
-                    merged[entry.key] = entry
+            # Collect all entries from all SSTables
+            merged: dict[str, SSTableEntry] = {}
+            # Process oldest first so newer entries overwrite older ones
+            for sstable in reversed(self.sstables):
+                for entry in sstable.all_entries():
+                    if entry.key not in merged or entry.timestamp >= merged[entry.key].timestamp:
+                        merged[entry.key] = entry
 
-        # Remove tombstones
-        live_entries = {k: v for k, v in merged.items() if not v.is_deleted()}
+            # Remove tombstones
+            live_entries = {k: v for k, v in merged.items() if not v.is_deleted()}
 
-        # Write compacted SSTable
-        filepath = os.path.join(self.data_dir, f"sstable_{self._sstable_counter:010d}")
-        self._sstable_counter += 1
-        new_sstable = SSTable.flush_to_disk(live_entries, filepath)
+            # Write compacted SSTable
+            filepath = os.path.join(self.data_dir, f"sstable_{self._sstable_counter:010d}")
+            self._sstable_counter += 1
+            new_sstable = SSTable.flush_to_disk(live_entries, filepath)
 
-        # Remove old SSTable files
-        for sstable in self.sstables:
-            try:
-                os.remove(sstable.filepath)
-                os.remove(sstable.filepath + ".meta")
-            except FileNotFoundError:
-                pass
+            # Remove old SSTable files
+            for sstable in self.sstables:
+                try:
+                    os.remove(sstable.filepath)
+                    os.remove(sstable.filepath + ".meta")
+                except FileNotFoundError:
+                    pass
 
-        self.sstables = [new_sstable]
+            self.sstables = [new_sstable]
 
     def close(self) -> None:
-        """Flush any remaining MemTable data to disk."""
-        self._flush()
+        """Flush any remaining MemTable data to disk and close the WAL."""
+        with self._lock:
+            self._flush()
+            if self._wal_file is not None:
+                self._wal_file.close()
+                self._wal_file = None
 
     def __repr__(self) -> str:
         return (
